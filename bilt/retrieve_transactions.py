@@ -502,6 +502,8 @@ def write_csv(output_path: Path, rows: list[dict[str, str]]) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Export Bilt transactions to CSV.")
     parser.add_argument("--output", help="Optional output CSV path.")
+    parser.add_argument("--start-date", type=dt.date.fromisoformat, help="Start date in YYYY-MM-DD format.")
+    parser.add_argument("--end-date", type=dt.date.fromisoformat, help="End date in YYYY-MM-DD format.")
     parser.add_argument(
         "--page-size",
         type=int,
@@ -524,6 +526,19 @@ def main() -> int:
 
     if args.page_size <= 0:
         raise BiltError("--page-size must be greater than 0.")
+    if (args.start_date is None) != (args.end_date is None):
+        raise BiltError("--start-date and --end-date must be supplied together.")
+    if args.start_date is not None and args.start_date > args.end_date:
+        raise BiltError("--start-date must be on or before --end-date.")
+
+    if args.start_date is None:
+        today = dt.date.today()
+        start_date, end_date = prompt_date_range(
+            default_start=today.replace(day=1),
+            default_end=today,
+        )
+    else:
+        start_date, end_date = args.start_date, args.end_date
 
     session = requests.Session()
 
@@ -532,12 +547,6 @@ def main() -> int:
     wallet_payload, token = fetch_wallet(session, token, cache, cache_path)
     cards = extract_cards(wallet_payload)
     card_id = choose_card(cards)
-
-    today = dt.date.today()
-    start_date, end_date = prompt_date_range(
-        default_start=today.replace(day=1),
-        default_end=today,
-    )
 
     print_info(f"Fetching transactions for card {card_id} from {start_date} to {end_date}.")
     transactions, token = fetch_transactions(
