@@ -16,7 +16,7 @@ python -m empower.upload_transactions <path-to-csv>
 python -m empower.delete_transactions
 ```
 
-Each module supports `--help`. There are no automated tests or linting configs in this repo.
+Each module supports `--help`. Run the safeguard test with `python -m unittest discover -s tests -v`. There is no linting config.
 
 ## Architecture
 

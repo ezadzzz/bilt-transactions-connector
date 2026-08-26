@@ -52,6 +52,11 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_TIMEOUT_SECONDS,
         help=f"HTTP timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS}).",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview the complete batch without creating Empower transactions or saving state.",
+    )
     return parser.parse_args()
 
 
@@ -205,7 +210,12 @@ def choose_existing_category(categories: list[EmpowerCategory], initial_query: s
         logger.warning("Please choose a category number or enter a search term.")
 
 
-def prompt_resolution_action(transaction: CsvTransaction, suggestions: list[EmpowerCategory]) -> str:
+def prompt_resolution_action(
+    transaction: CsvTransaction,
+    suggestions: list[EmpowerCategory],
+    *,
+    allow_create: bool = True,
+) -> str:
     print(
         "\nUnmatched category for row "
         f"{transaction.row_number}: {transaction.merchant} | amount {format_decimal(transaction.amount)} "
@@ -215,13 +225,17 @@ def prompt_resolution_action(transaction: CsvTransaction, suggestions: list[Empo
         print("Suggested Empower categories:")
         for index, category in enumerate(suggestions, start=1):
             print(f"  {index}. {category.name} [{category.category_type}] (id={category.category_id})")
-    print("Options: [m]ap existing category, [c]reate new category, [s]kip transaction")
+    options = "[m]ap existing category, [s]kip transaction"
+    if allow_create:
+        options = "[m]ap existing category, [c]reate new category, [s]kip transaction"
+    print(f"Options: {options}")
 
     while True:
-        choice = input("Choose an option (m/c/s): ").strip().lower()
-        if choice in {"m", "c", "s"}:
+        choices = {"m", "s"} | ({"c"} if allow_create else set())
+        choice = input(f"Choose an option ({'/'.join(sorted(choices))}): ").strip().lower()
+        if choice in choices:
             return choice
-        logger.warning("Please enter 'm', 'c', or 's'.")
+        logger.warning("Please enter one of: %s.", ", ".join(sorted(choices)))
 
 
 def create_new_category_flow(client: EmpowerClient, categories: list[EmpowerCategory]) -> EmpowerCategory:
@@ -270,9 +284,10 @@ def apply_resolution_action(
     *,
     save_mapping: bool,
     mapping_store: dict[str, dict[str, Any]] | None,
+    allow_create: bool = True,
 ) -> bool:
     while True:
-        action = prompt_resolution_action(transaction, suggestions)
+        action = prompt_resolution_action(transaction, suggestions, allow_create=allow_create)
         if action == "m":
             try:
                 chosen_category = choose_existing_category(categories, transaction.bilt_category)
@@ -330,6 +345,8 @@ def resolve_categories(
     client: EmpowerClient,
     categories: list[EmpowerCategory],
     mapping_store: dict[str, dict[str, Any]],
+    *,
+    allow_create: bool = True,
 ) -> None:
     category_by_id, by_normalized_name = build_category_indexes(categories)
 
@@ -367,6 +384,7 @@ def resolve_categories(
             suggestions,
             save_mapping=True,
             mapping_store=mapping_store,
+            allow_create=allow_create,
         )
         if created_category:
             category_by_id, by_normalized_name = build_category_indexes(categories)
@@ -479,6 +497,46 @@ def print_summary(
             )
 
 
+def run_workflow(
+    transactions: list[CsvTransaction],
+    mapping_file: Path,
+    client: EmpowerClient,
+    *,
+    dry_run: bool = False,
+) -> int:
+    mapping_store = load_mapping_file(mapping_file)
+
+    logger.info("Fetching Empower accounts.")
+    accounts = client.get_accounts()
+    account = client.choose_account(accounts)
+
+    logger.info("Fetching Empower categories.")
+    categories = client.get_categories()
+    resolve_categories(
+        transactions,
+        client,
+        categories,
+        mapping_store,
+        allow_create=not dry_run,
+    )
+
+    if dry_run:
+        skipped_transactions = [transaction for transaction in transactions if transaction.skipped]
+        print_review(transactions)
+        print("\nDry run: no transactions uploaded.")
+        print_summary([], [], skipped_transactions)
+        return 0
+
+    confirmed_transactions = review_and_confirm(transactions, client, categories)
+    skipped_transactions = [transaction for transaction in transactions if transaction.skipped]
+    logger.info("Uploading %s transactions to %s.", len(confirmed_transactions), account.name)
+    uploaded, failed = upload_transactions(client, account, confirmed_transactions)
+    save_json_file(mapping_file, mapping_store)
+    logger.info("Saved category mappings to %s.", mapping_file)
+    print_summary(uploaded, failed, skipped_transactions)
+    return 0 if not failed else 1
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 
@@ -495,30 +553,15 @@ def main() -> int:
         csrf = args.csrf
     else:
         csrf, jsessionid, extra_cookies = ensure_empower_auth(force=args.force_login)
-    mapping_file = Path(args.mapping_file)
-
     transactions = read_transactions(csv_path)
-    mapping_store = load_mapping_file(mapping_file)
-
     client = EmpowerClient(jsessionid=jsessionid, csrf=csrf, timeout=args.timeout, extra_cookies=extra_cookies)
-
-    logger.info("Fetching Empower accounts.")
-    accounts = client.get_accounts()
-    account = client.choose_account(accounts)
-
-    logger.info("Fetching Empower categories.")
-    categories = client.get_categories()
-    resolve_categories(transactions, client, categories, mapping_store)
-
-    confirmed_transactions = review_and_confirm(transactions, client, categories)
-    skipped_transactions = [transaction for transaction in transactions if transaction.skipped]
-    logger.info("Uploading %s transactions to %s.", len(confirmed_transactions), account.name)
-    uploaded, failed = upload_transactions(client, account, confirmed_transactions)
-    save_json_file(mapping_file, mapping_store)
-    logger.info("Saved category mappings to %s.", mapping_file)
-    print_summary(uploaded, failed, skipped_transactions)
-
-    return 0 if not failed else 1
+    mapping_file = Path(args.mapping_file)
+    return run_workflow(
+        transactions,
+        mapping_file,
+        client,
+        dry_run=args.dry_run,
+    )
 
 
 if __name__ == "__main__":
