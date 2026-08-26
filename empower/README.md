@@ -46,18 +46,19 @@ Options:
 Workflow:
 
 1. Load the CSV exported by `python -m bilt.retrieve_transactions`
-2. Fetch available Empower accounts and choose the destination account
+2. Require exactly one Empower account named `Bilt 2.0`
 3. Fetch current Empower categories
 4. Resolve each Bilt category using this order:
    - saved local mapping
    - exact case-insensitive match
    - normalized match
    - interactive selection with fuzzy suggestions
-5. For unmatched categories, choose to map, create a category, or skip the transaction
-6. Review the full upload batch before submission
+5. For unmatched categories, choose an existing mapping, explicitly confirm category creation, or skip the transaction
+6. Review the full classification, signed totals, and upload batch before submission
 7. Skip identities already confirmed uploaded and stop if any prior request remains pending
 8. Journal `pending` immediately before each sequential Empower request, then `uploaded` or `failed`
 9. Save reusable category mappings for future runs
+10. Report every final outcome and remind you to update the manual liability balance after a successful upload
 
 Mapping file behavior:
 
@@ -70,8 +71,9 @@ Mapping file behavior:
 Notes:
 
 - The uploader prints a review table before creating any Empower transactions
+- Zero or multiple exact `Bilt 2.0` account matches stop the run
 - Skipped rows are excluded from upload
-- Newly created Empower categories are usable immediately in the same run
+- Category creation requires its own confirmation immediately before the Empower write
 
 ## Delete Manual Transactions
 
