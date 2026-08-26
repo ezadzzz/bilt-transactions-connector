@@ -17,3 +17,12 @@ class BiltError(Exception):
 
 class UnauthorizedError(BiltError):
     """Raised when a protected Bilt API endpoint returns 401."""
+
+
+class ProtectedStateError(BiltError, EmpowerLoginError):
+    """Raised when protected local authentication state is unsafe or unreadable."""
+
+
+def redacted_http_failure(action: str, status_code: int) -> str:
+    """Describe an HTTP failure without reflecting possibly sensitive response content."""
+    return f"{action} failed with HTTP {status_code}; response content was redacted."

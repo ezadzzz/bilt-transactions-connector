@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.csv
+*.bin
 .bilt_token_cache.json
 empower/category_mappings.json
 empower/.empower_auth_cache.json

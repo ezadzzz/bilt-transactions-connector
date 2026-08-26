@@ -15,21 +15,11 @@ Run both commands from the repository root.
 
 Both scripts log in to Empower automatically.
 
-**First run:** the script prompts for your Empower username, password, and plan/employer code (e.g. `TriNet`). On a new device it also sends an SMS/email activation code — enter it when prompted. Credentials are never stored; only the resulting session tokens are cached.
+**First run:** the script prompts for your Empower username, password, and plan/employer code (e.g. `TriNet`). On a new device it also sends an SMS/email activation code — enter it when prompted. Passwords and activation codes are never stored.
 
 **Subsequent runs:** the cached session is reused. Use `--force-login` to re-authenticate if the session has expired.
 
-**Cache file:** `empower/.empower_auth_cache.json` (gitignored)
-
-### Manual override
-
-If you prefer to supply session values directly (e.g. from browser DevTools), pass them as flags and auto-login is skipped:
-
-```bash
-python -m empower.upload_transactions transactions.csv \
-  --jsessionid '<cookie-value>' \
-  --csrf '<csrf-token>'
-```
+**Protected cache:** `%LOCALAPPDATA%\BiltEmpowerConnector\empower_auth.bin`. Reusable cookies and session tokens are encrypted with Windows DPAPI for the current user. Legacy plaintext `empower/.empower_auth_cache.json` files are refused and must be removed manually.
 
 ## Upload Transactions
 
@@ -47,8 +37,6 @@ python -m empower.upload_transactions --help
 
 Options:
 
-- `--jsessionid <value>`: override auto-login with a manual JSESSIONID cookie
-- `--csrf <value>`: override auto-login with a manual csrf token
 - `--force-login`: ignore the cached session and re-authenticate
 - `--mapping-file <path>`: override the local Bilt-to-Empower mapping file
 - `--timeout <seconds>`: override the HTTP timeout
@@ -70,7 +58,7 @@ Workflow:
 
 Mapping file behavior:
 
-- Default mapping file: `empower/category_mappings.json`
+- Default mapping file: `%LOCALAPPDATA%\BiltEmpowerConnector\category_mappings.json`
 - New saved mappings are reused on later runs
 - Review-time one-off edits affect only the current run unless a new mapping is explicitly saved
 
@@ -96,14 +84,12 @@ python -m empower.delete_transactions --help
 
 Options:
 
-- `--jsessionid <value>`: override auto-login with a manual JSESSIONID cookie
-- `--csrf <value>`: override auto-login with a manual csrf token
 - `--force-login`: ignore the cached session and re-authenticate
 - `--timeout <seconds>`: override the HTTP timeout
 
 Workflow:
 
-1. Authenticate (auto-login or manual session values)
+1. Authenticate using protected state or interactive login
 2. Prompt for a date range, defaulting to the first day of the current month through today
 3. Fetch available Empower accounts and choose one
 4. Fetch categories and transactions for the chosen account and date range

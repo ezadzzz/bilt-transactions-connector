@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import getpass
 import hashlib
-import json
 import logging
 import socket
 import time
@@ -20,7 +19,8 @@ from typing import Any
 
 import requests
 
-from utils.errors import EmpowerLoginError
+from utils.errors import EmpowerLoginError, redacted_http_failure
+from utils.protected_state import application_dir, load_protected_json, refuse_legacy_cache, save_protected_json
 
 EMPOWER_AUTH_URL = "https://pc-api.empower-retirement.com/api/auth/multiauth/noauth/authenticate"
 PARTICIPANT_BASE_URL = "https://participant.empower-retirement.com/participant-web-services/rest"
@@ -35,7 +35,8 @@ PARTICIPANT_MFA_SEND_URL = f"{PARTICIPANT_BASE_URL}/partialauth/mfa/createAndDel
 PARTICIPANT_MFA_VERIFY_URL = f"{PARTICIPANT_BASE_URL}/partialauth/mfa/verifycode"
 EMPOWER_SAML_URL = "https://pc-api.empower-retirement.com/api/empower/sso/saml2"
 
-DEFAULT_AUTH_CACHE = Path("empower/.empower_auth_cache.json")
+DEFAULT_AUTH_CACHE = application_dir() / "empower_auth.bin"
+LEGACY_AUTH_CACHE = Path("empower/.empower_auth_cache.json")
 CACHE_TTL_SECONDS = 1800
 DEFAULT_TIMEOUT = 30
 
@@ -74,20 +75,13 @@ def _browser_headers() -> dict[str, str]:
 
 
 def load_auth_cache(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError):
-        return {}
+    if path == LEGACY_AUTH_CACHE:
+        refuse_legacy_cache(path)
+    return load_protected_json(path)
 
 
 def save_auth_cache(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, sort_keys=True)
+    save_protected_json(path, data)
 
 
 def _step1_get_id_token(session: requests.Session, username: str, password: str, accu: str) -> str:
@@ -101,9 +95,7 @@ def _step1_get_id_token(session: requests.Session, username: str, password: str,
     }
     response = session.post(EMPOWER_AUTH_URL, json=payload, timeout=DEFAULT_TIMEOUT)
     if response.status_code >= 400:
-        raise EmpowerLoginError(
-            f"Credential authentication failed ({response.status_code}): {response.text[:400]}"
-        )
+        raise EmpowerLoginError(redacted_http_failure("Credential authentication", response.status_code))
     try:
         body = response.json()
     except ValueError as exc:
@@ -150,9 +142,7 @@ def _mfa_flow(session: requests.Session, accu: str) -> None:
             delivery_set = [o for o in raw if isinstance(o, dict) and o.get("deliveryType")]
 
     if not delivery_set:
-        raise EmpowerLoginError(
-            f"No MFA delivery options returned. Raw response: {opts_resp.text[:400]}"
-        )
+        raise EmpowerLoginError("No MFA delivery options returned; response content was redacted.")
 
     if len(delivery_set) == 1:
         chosen = delivery_set[0]["deliveryType"]
@@ -175,9 +165,7 @@ def _mfa_flow(session: requests.Session, accu: str) -> None:
         timeout=DEFAULT_TIMEOUT,
     )
     if send_resp.status_code >= 400:
-        raise EmpowerLoginError(
-            f"Failed to send MFA code ({send_resp.status_code}): {send_resp.text[:300]}"
-        )
+        raise EmpowerLoginError(redacted_http_failure("Send MFA code", send_resp.status_code))
     logger.info("MFA code sent via %s.", chosen)
 
     while True:
@@ -193,9 +181,7 @@ def _mfa_flow(session: requests.Session, accu: str) -> None:
         timeout=DEFAULT_TIMEOUT,
     )
     if verify_resp.status_code >= 400:
-        raise EmpowerLoginError(
-            f"MFA verification failed ({verify_resp.status_code}): {verify_resp.text[:300]}"
-        )
+        raise EmpowerLoginError(redacted_http_failure("MFA verification", verify_resp.status_code))
     logger.info("MFA verification succeeded. Device registered for future logins.")
 
 
@@ -226,7 +212,7 @@ def _step2_establish_participant_session(session: requests.Session, id_token: st
     )
     if response.status_code >= 400:
         raise EmpowerLoginError(
-            f"Participant session establishment failed ({response.status_code}): {response.text[:400]}"
+            redacted_http_failure("Participant session establishment", response.status_code)
         )
     try:
         body = response.json()
@@ -256,15 +242,11 @@ def _step3_get_saml_token(session: requests.Session) -> str:
     }
     response = session.get(PARTICIPANT_ELIGIBILITY_URL, headers=headers, timeout=DEFAULT_TIMEOUT)
     if response.status_code >= 400:
-        raise EmpowerLoginError(
-            f"Eligibility fetch failed ({response.status_code}): {response.text[:400]}"
-        )
+        raise EmpowerLoginError(redacted_http_failure("Eligibility fetch", response.status_code))
     try:
         body = response.json()
     except ValueError as exc:
         raise EmpowerLoginError("Eligibility response is not JSON.") from exc
-
-    logger.debug("home/eligibility response: %s", response.text[:2000])
 
     data = body.get("data") if isinstance(body, dict) else None
     saml_token = data.get("samlToken") if isinstance(data, dict) else None
@@ -284,9 +266,7 @@ def _step4_get_csrf_and_jsessionid(session: requests.Session, saml_token: str) -
         timeout=DEFAULT_TIMEOUT,
     )
     if response.status_code >= 400:
-        raise EmpowerLoginError(
-            f"SAML SSO failed ({response.status_code}): {response.text[:400]}"
-        )
+        raise EmpowerLoginError(redacted_http_failure("SAML SSO", response.status_code))
     try:
         body = response.json()
     except ValueError as exc:
@@ -301,7 +281,6 @@ def _step4_get_csrf_and_jsessionid(session: requests.Session, saml_token: str) -
         raise EmpowerLoginError("csrf missing in SAML SSO spHeader.")
 
     jsessionid = response.cookies.get("JSESSIONID")
-    logger.info("JSESSIONID from saml2 response: %s", jsessionid)
     if not jsessionid:
         raise EmpowerLoginError(
             "JSESSIONID cookie was not set by the SAML SSO response. "
@@ -370,6 +349,8 @@ def ensure_empower_auth(
     force: bool = False,
 ) -> tuple[str, str, dict[str, str]]:
     """Return (csrf, jsessionid, extra_cookies), using cache if fresh, otherwise re-authenticating."""
+    if cache_path == DEFAULT_AUTH_CACHE:
+        refuse_legacy_cache(LEGACY_AUTH_CACHE)
     if not force:
         cache = load_auth_cache(cache_path)
         jsessionid = cache.get("jsessionid")

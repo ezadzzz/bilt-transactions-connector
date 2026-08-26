@@ -5,8 +5,7 @@ This guide shows a full example workflow for:
 1. Retrieving transactions from Bilt
 2. Reviewing the output CSV format
 3. Uploading that CSV to Empower
-4. Recording `JSESSIONID` and `csrf` values
-5. Viewing and deleting manual transactions from Empower
+4. Viewing and deleting manual transactions from Empower
 
 Run all commands from the repository root.
 
@@ -22,8 +21,7 @@ Optional flags:
 
 ```bash
 python -m bilt.retrieve_transactions \
-  --output bilt/transactions_2026-03-01_2026-03-31.csv \
-  --cache-file bilt/.bilt_token_cache.json \
+  --output C:/private/transactions_2026-03-01_2026-03-31.csv \
   --page-size 100
 ```
 
@@ -42,10 +40,10 @@ Expected output filename pattern:
 transactions_<start-date>_<end-date>.csv
 ```
 
-Real example in this repo:
+Default location:
 
 ```text
-bilt/transactions_2026-02-01_2026-03-31.csv
+%LOCALAPPDATA%\BiltEmpowerConnector\exports\transactions_2026-02-01_2026-03-31.csv
 ```
 
 ## 2) Example Output CSV
@@ -70,32 +68,23 @@ Column meanings:
 - `merchant`: merchant/description text
 - `category`: Bilt category label
 
-## 3) Empower Session Values (JSESSIONID + csrf)
-Retrieve the **JSESSIONID** cookie value and **csrf** from your browser session.
+## 3) Empower Authentication
 
-See empower/README.md for more info
+The command prompts for login details when its current-user DPAPI-protected session has expired. Session secrets are not accepted on the command line.
 
 ## 4) Upload CSV to Empower
 
-Command (prompts for tokens if omitted):
+Command:
 
 ```bash
-python -m empower.upload_transactions bilt/transactions_2026-02-01_2026-03-31.csv
-```
-
-Command with explicit session values:
-
-```bash
-python -m empower.upload_transactions bilt/transactions_2026-02-01_2026-03-31.csv \
-  --jsessionid '<your-jsessionid>' \
-  --csrf '<your-csrf>'
+python -m empower.upload_transactions "%LOCALAPPDATA%\BiltEmpowerConnector\exports\transactions_2026-02-01_2026-03-31.csv"
 ```
 
 Optional flags:
 
 ```bash
-python -m empower.upload_transactions bilt/transactions_2026-02-01_2026-03-31.csv \
-  --mapping-file empower/category_mappings.json \
+python -m empower.upload_transactions C:/private/transactions_2026-02-01_2026-03-31.csv \
+  --mapping-file C:/private/category_mappings.json \
   --timeout 30
 ```
 
@@ -118,7 +107,7 @@ The uploader attempts category matching between a Bilt category and existing emp
 
 #### 1) Saved Mapping Lookup
 
-The script first checks `empower/category_mappings.json` (or your `--mapping-file`) for the Bilt category name.
+The script first checks the LocalAppData mapping store (or your `--mapping-file`) for the Bilt category name.
 
 - It first tries an exact key match.
 - If not found, it tries normalized key matching.
@@ -180,14 +169,6 @@ Command:
 python -m empower.delete_transactions
 ```
 
-Command with explicit session values:
-
-```bash
-python -m empower.delete_transactions \
-  --jsessionid '<your-jsessionid>' \
-  --csrf '<your-csrf>'
-```
-
 What the script does:
 
 1. Prompts for date range (default is first day of current month through today).
@@ -204,7 +185,7 @@ What the script does:
 python -m bilt.retrieve_transactions
 
 # 2) Upload exported CSV to Empower
-python -m empower.upload_transactions bilt/transactions_2026-02-01_2026-03-31.csv
+python -m empower.upload_transactions "%LOCALAPPDATA%\BiltEmpowerConnector\exports\transactions_2026-02-01_2026-03-31.csv"
 
 # 3) Review and delete manual entries in Empower
 python -m empower.delete_transactions
@@ -214,4 +195,4 @@ python -m empower.delete_transactions
 
 - If imports fail, make sure you are running from the repository root.
 - Use module execution (`python -m ...`) instead of file execution (`python path/to/script.py`).
-- If Empower rejects requests, refresh your `JSESSIONID` and `csrf` from a new browser session.
+- If Empower rejects a protected session, rerun with `--force-login`.

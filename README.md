@@ -52,14 +52,13 @@ What it does:
 Common flags:
 
 - `--output <path>`: write the CSV to a custom location
-- `--cache-file <path>`: override the token cache file path
 - `--page-size <n>`: override the Bilt transactions page size
 - `--force-otp`: ignore the cache and force a new OTP login
 
 Default output filename:
 
 ```text
-transactions_<start-date>_<end-date>.csv
+%LOCALAPPDATA%\BiltEmpowerConnector\exports\transactions_<start-date>_<end-date>.csv
 ```
 
 CSV columns:
@@ -72,10 +71,11 @@ CSV columns:
 - `merchant`
 - `category`
 
-Cache behavior:
+Protected-state behavior:
 
-- Default cache file: `bilt/.bilt_token_cache.json`
-- Stored values: phone number, refresh token, JWT, JWT expiry, updated timestamp
+- Default protected cache: `%LOCALAPPDATA%\BiltEmpowerConnector\bilt_auth.bin`
+- The refresh token and JWT are encrypted with Windows DPAPI for the current user; passwords and OTPs are never stored
+- Legacy plaintext `bilt/.bilt_token_cache.json` files are refused and must be removed manually
 - If a protected Bilt endpoint returns `401`, the exporter re-runs the auth chain and retries once
 
 ### Empower Upload

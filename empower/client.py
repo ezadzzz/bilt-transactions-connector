@@ -9,7 +9,7 @@ from typing import Any
 import requests
 
 from utils.helpers import format_decimal, parse_created_at, parse_decimal, sanitize_jsessionid
-from utils.errors import EmpowerError
+from utils.errors import EmpowerError, redacted_http_failure
 from .models import CsvTransaction, EmpowerAccount, EmpowerCategory, EmpowerTransaction
 
 EMPOWER_API_BASE_URL = "https://pc-api.empower-retirement.com/api"
@@ -52,9 +52,7 @@ class EmpowerClient:
         )
 
         if response.status_code >= 400:
-            raise EmpowerError(
-                f"{method} {endpoint} failed with {response.status_code}: {response.text[:500]}"
-            )
+            raise EmpowerError(redacted_http_failure(f"{method} {endpoint}", response.status_code))
         logger.info("%s %s returned %s.", method, endpoint, response.status_code)
 
         try:
@@ -74,7 +72,7 @@ class EmpowerClient:
                     err_msg = first_error.get("message")
                     if isinstance(err_msg, str) and err_msg.strip():
                         raise EmpowerError(
-                            f"{method} {endpoint} returned an error. Response: {err_msg.strip()}"
+                            f"{method} {endpoint} returned an error; response content was redacted."
                         )
 
         return payload

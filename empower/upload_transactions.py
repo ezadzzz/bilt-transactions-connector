@@ -22,10 +22,11 @@ from utils.helpers import (
     save_json_file,
 )
 from utils.errors import EmpowerError, EmpowerLoginError
+from utils.protected_state import application_dir
 from .models import CsvTransaction, EmpowerAccount, EmpowerCategory
 
 DEFAULT_TIMEOUT_SECONDS = 30
-DEFAULT_MAPPING_FILE = Path(__file__).with_name("category_mappings.json")
+DEFAULT_MAPPING_FILE = application_dir() / "category_mappings.json"
 LOG_FORMAT = "[%(levelname)s] %(message)s"
 
 logger = logging.getLogger(__name__)
@@ -35,8 +36,6 @@ RejectedTransaction = tuple[CsvTransaction, str]
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Upload Bilt transactions CSV rows into Empower.")
     parser.add_argument("csv_path", help="Path to a Bilt-exported CSV file.")
-    parser.add_argument("-j", "--jsessionid", help="Empower JSESSIONID cookie (overrides auto-login).")
-    parser.add_argument("-c", "--csrf", help="Empower csrf token (overrides auto-login).")
     parser.add_argument(
         "--force-login",
         action="store_true",
@@ -598,12 +597,7 @@ def main() -> int:
     if args.timeout <= 0:
         raise EmpowerError("--timeout must be greater than 0.")
 
-    extra_cookies: dict[str, str] = {}
-    if args.jsessionid and args.csrf:
-        jsessionid = args.jsessionid
-        csrf = args.csrf
-    else:
-        csrf, jsessionid, extra_cookies = ensure_empower_auth(force=args.force_login)
+    csrf, jsessionid, extra_cookies = ensure_empower_auth(force=args.force_login)
     transactions = read_transactions(csv_path)
     client = EmpowerClient(jsessionid=jsessionid, csrf=csrf, timeout=args.timeout, extra_cookies=extra_cookies)
     mapping_file = Path(args.mapping_file)

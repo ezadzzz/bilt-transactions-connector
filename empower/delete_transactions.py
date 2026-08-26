@@ -22,8 +22,6 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Retrieve Empower transactions for a date range and delete selected manual transactions."
     )
-    parser.add_argument("-j", "--jsessionid", help="Empower JSESSIONID cookie (overrides auto-login).")
-    parser.add_argument("-c", "--csrf", help="Empower csrf token (overrides auto-login).")
     parser.add_argument(
         "--force-login",
         action="store_true",
@@ -189,12 +187,7 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     args = parse_args()
 
-    extra_cookies: dict[str, str] = {}
-    if args.jsessionid and args.csrf:
-        jsessionid = args.jsessionid.strip()
-        csrf = args.csrf.strip()
-    else:
-        csrf, jsessionid, extra_cookies = ensure_empower_auth(force=args.force_login)
+    csrf, jsessionid, extra_cookies = ensure_empower_auth(force=args.force_login)
     today = dt.date.today()
     start_date, end_date = prompt_date_range(
         default_start=today.replace(day=1),

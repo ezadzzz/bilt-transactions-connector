@@ -20,8 +20,9 @@ from typing import Any, Callable
 
 import requests
 
-from utils.errors import BiltError, UnauthorizedError
+from utils.errors import BiltError, UnauthorizedError, redacted_http_failure
 from utils.helpers import prompt_date_range
+from utils.protected_state import application_dir, load_protected_json, refuse_legacy_cache, save_protected_json
 
 ID_BASE_URL = "https://id.biltrewards.com"
 WEB_BASE_URL = "https://www.bilt.com"
@@ -29,7 +30,9 @@ API_BASE_URL = "https://api.biltrewards.com"
 
 DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_PAGE_SIZE = 100
-DEFAULT_CACHE_FILE = "bilt/.bilt_token_cache.json"
+DEFAULT_CACHE_FILE = application_dir() / "bilt_auth.bin"
+DEFAULT_EXPORT_DIR = application_dir() / "exports"
+LEGACY_CACHE_FILE = Path("bilt/.bilt_token_cache.json")
 
 
 def print_info(message: str) -> None:
@@ -45,22 +48,13 @@ def print_error(message: str) -> None:
 
 
 def load_cache(cache_path: Path) -> dict[str, Any]:
-    if not cache_path.exists():
-        return {}
-
-    try:
-        with cache_path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError) as exc:
-        print_warn(f"Cache file is unreadable ({exc}). Starting with empty cache.")
-        return {}
+    if cache_path == LEGACY_CACHE_FILE:
+        refuse_legacy_cache(cache_path)
+    return load_protected_json(cache_path)
 
 
 def save_cache(cache_path: Path, cache_data: dict[str, Any]) -> None:
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    with cache_path.open("w", encoding="utf-8") as f:
-        json.dump(cache_data, f, indent=2, sort_keys=True)
+    save_protected_json(cache_path, cache_data)
 
 
 def decode_jwt_exp(token: str) -> int | None:
@@ -120,15 +114,13 @@ def request_json(
     response = session.request(method=method, url=url, timeout=timeout, **kwargs)
 
     if response.status_code == 401:
-        raise UnauthorizedError(f"401 from {url}")
+        raise UnauthorizedError("Bilt request failed with HTTP 401; response content was redacted.")
 
     if expected_status is not None and response.status_code != expected_status:
-        raise BiltError(
-            f"{method} {url} failed with {response.status_code}: {response.text[:500]}"
-        )
+        raise BiltError(redacted_http_failure(f"Bilt {method} request", response.status_code))
 
     if response.status_code >= 400:
-        raise BiltError(f"{method} {url} failed with {response.status_code}: {response.text[:500]}")
+        raise BiltError(redacted_http_failure(f"Bilt {method} request", response.status_code))
 
     if not response.text.strip():
         return {}
@@ -137,7 +129,7 @@ def request_json(
         data = response.json()
         return data if isinstance(data, dict) else {"data": data}
     except ValueError as exc:
-        raise BiltError(f"{method} {url} did not return JSON.") from exc
+        raise BiltError(f"Bilt {method} request did not return JSON; response content was redacted.") from exc
 
 
 def trigger_sms(session: requests.Session, phone: str) -> str:
@@ -153,7 +145,7 @@ def trigger_sms(session: requests.Session, phone: str) -> str:
 
     response = session.post(url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT_SECONDS)
     if response.status_code >= 400:
-        raise BiltError(f"Failed to trigger SMS ({response.status_code}): {response.text[:500]}")
+        raise BiltError(redacted_http_failure("Trigger SMS", response.status_code))
 
     try:
         body = response.json()
@@ -187,7 +179,7 @@ def verify_otp_and_get_tokens(
 
     response = session.put(url, json=payload, timeout=DEFAULT_TIMEOUT_SECONDS)
     if response.status_code >= 400:
-        raise BiltError(f"OTP verification failed ({response.status_code}): {response.text[:500]}")
+        raise BiltError(redacted_http_failure("OTP verification", response.status_code))
 
     try:
         body = response.json()
@@ -267,7 +259,7 @@ def ensure_auth(
     print_info("Starting SMS OTP authentication flow.")
     phone = ask_phone(cache.get("phone") if isinstance(cache.get("phone"), str) else None)
     verification_id = trigger_sms(session, phone)
-    print_info(f"OTP requested. verificationId captured: {verification_id}")
+    print_info("OTP requested.")
     otp_code = ask_otp()
     access_token, refresh_token = verify_otp_and_get_tokens(session, phone, verification_id, otp_code)
 
@@ -292,7 +284,7 @@ def request_with_reauth(
     response = request_fn(bearer_token)
     if response.status_code != 401:
         if response.status_code >= 400:
-            raise BiltError(f"Request failed ({response.status_code}): {response.text[:500]}")
+            raise BiltError(redacted_http_failure("Protected request", response.status_code))
         try:
             payload = response.json()
             if isinstance(payload, dict):
@@ -311,7 +303,7 @@ def request_with_reauth(
     new_token = ensure_auth(session, cache, cache_path, force_otp=False)
     retry_response = request_fn(new_token)
     if retry_response.status_code >= 400:
-        raise BiltError(f"Retry after re-auth failed ({retry_response.status_code}): {retry_response.text[:500]}")
+        raise BiltError(redacted_http_failure("Retry after re-auth", retry_response.status_code))
 
     try:
         payload = retry_response.json()
@@ -509,11 +501,6 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Export Bilt transactions to CSV.")
     parser.add_argument("--output", help="Optional output CSV path.")
     parser.add_argument(
-        "--cache-file",
-        default=DEFAULT_CACHE_FILE,
-        help=f"Token cache file path (default: {DEFAULT_CACHE_FILE}).",
-    )
-    parser.add_argument(
         "--page-size",
         type=int,
         default=DEFAULT_PAGE_SIZE,
@@ -529,7 +516,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    cache_path = Path(args.cache_file)
+    refuse_legacy_cache(LEGACY_CACHE_FILE)
+    cache_path = DEFAULT_CACHE_FILE
     cache = load_cache(cache_path)
 
     if args.page_size <= 0:
@@ -571,12 +559,8 @@ def main() -> int:
     output_path = (
         Path(args.output)
         if args.output
-        else Path(f"transactions_{start_date.isoformat()}_{end_date.isoformat()}.csv")
+        else DEFAULT_EXPORT_DIR / f"transactions_{start_date.isoformat()}_{end_date.isoformat()}.csv"
     )
-
-    # Make sure the output path starts with "bilt/"
-    if output_path.parts[0] != "bilt":
-        output_path = Path("bilt") / output_path
     
     write_csv(output_path, rows)
 
