@@ -12,6 +12,7 @@ from typing import Any
 
 from .auth import ensure_empower_auth
 from .client import EmpowerClient
+from .upload_journal import classify_journal, load_journal, record_transition
 from utils.helpers import (
     ask_non_empty,
     format_decimal,
@@ -21,7 +22,7 @@ from utils.helpers import (
     parse_decimal,
     save_json_file,
 )
-from utils.errors import EmpowerError, EmpowerLoginError
+from utils.errors import EmpowerConfirmedFailure, EmpowerError, EmpowerLoginError
 from utils.protected_state import application_dir
 from .models import CsvTransaction, EmpowerAccount, EmpowerCategory
 
@@ -57,11 +58,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Preview the complete batch without creating Empower transactions or saving state.",
     )
+    parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Explicitly retry identities whose previous Empower request was confirmed failed.",
+    )
     return parser.parse_args()
 
 
 def read_transactions(csv_path: Path) -> list[CsvTransaction]:
-    required_columns = {"amount", "createdAt", "merchant", "category", "currency", "status", "type"}
+    required_columns = {"cardId", "amount", "createdAt", "merchant", "category", "currency", "status", "type"}
     try:
         with csv_path.open("r", encoding="utf-8", newline="") as file_handle:
             reader = csv.DictReader(file_handle)
@@ -76,17 +82,20 @@ def read_transactions(csv_path: Path) -> list[CsvTransaction]:
             for index, row in enumerate(reader, start=2):
                 if row is None:
                     continue
+                created_at = row.get("createdAt") or ""
                 rows.append(
                     CsvTransaction(
                         row_number=index,
-                        transaction_date=parse_created_at(row.get("createdAt", "")),
-                        merchant=(row.get("merchant") or "").strip(),
+                        transaction_date=parse_created_at(created_at),
+                        merchant=row.get("merchant") or "",
                         bilt_category=(row.get("category") or "UNCATEGORIZED").strip() or "UNCATEGORIZED",
                         amount=parse_decimal(row.get("amount", ""), field_name="amount"),
                         currency=(row.get("currency") or "").strip(),
                         status=(row.get("status") or "").strip(),
                         transaction_type=(row.get("type") or "").strip(),
                         subtype=(row.get("subtype") or "").strip(),
+                        card_id=(row.get("cardId") or "").strip(),
+                        created_at=created_at,
                     )
                 )
     except OSError as exc:
@@ -493,15 +502,20 @@ def upload_transactions(
     client: EmpowerClient,
     account: EmpowerAccount,
     transactions: list[CsvTransaction],
+    state_dir: Path,
+    journal: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[tuple[CsvTransaction, str]]]:
     successes: list[dict[str, Any]] = []
     failures: list[tuple[CsvTransaction, str]] = []
     for transaction in transactions:
+        record_transition(state_dir, journal, transaction, "pending")
         try:
             response = client.create_transaction(account.account_id, transaction)
-        except EmpowerError as exc:
+        except EmpowerConfirmedFailure as exc:
+            record_transition(state_dir, journal, transaction, "failed")
             failures.append((transaction, str(exc)))
             continue
+        record_transition(state_dir, journal, transaction, "uploaded")
         successes.append(response)
     return successes, failures
 
@@ -511,12 +525,17 @@ def print_summary(
     failed: list[tuple[CsvTransaction, str]],
     skipped: list[CsvTransaction],
     rejected: list[RejectedTransaction],
+    *,
+    duplicate_count: int = 0,
+    retryable_count: int = 0,
 ) -> None:
     print("\nUpload summary:")
     print(f"  Uploaded: {len(uploaded)}")
     print(f"  Failed:   {len(failed)}")
     print(f"  Skipped:  {len(skipped)}")
     print(f"  Rejected: {len(rejected)}")
+    print(f"  Duplicate: {duplicate_count}")
+    print(f"  Retryable failures: {retryable_count}")
 
     if failed:
         print("\nFailures:")
@@ -544,6 +563,9 @@ def run_workflow(
     client: EmpowerClient,
     *,
     dry_run: bool = False,
+    state_dir: Path | None = None,
+    retry_failed: bool = False,
+    journal: dict[str, Any] | None = None,
 ) -> int:
     transactions, rejected = classify_transactions(transactions)
     print_rejections(rejected)
@@ -552,6 +574,27 @@ def run_workflow(
         if dry_run:
             print("\nDry run: no transactions uploaded.")
         print_summary([], [], [], rejected)
+        return 0
+
+    journal_dir = state_dir or application_dir()
+    journal = journal if journal is not None else load_journal(journal_dir)
+    transactions, duplicates, retryable = classify_journal(
+        transactions,
+        journal,
+        retry_failed=retry_failed,
+    )
+    if not transactions:
+        print("\nNo new transactions available to upload.")
+        if dry_run:
+            print("\nDry run: no transactions uploaded.")
+        print_summary(
+            [],
+            [],
+            [],
+            rejected,
+            duplicate_count=len(duplicates),
+            retryable_count=len(retryable),
+        )
         return 0
 
     mapping_store = load_mapping_file(mapping_file)
@@ -574,16 +617,36 @@ def run_workflow(
         skipped_transactions = [transaction for transaction in transactions if transaction.skipped]
         print_review(transactions)
         print("\nDry run: no transactions uploaded.")
-        print_summary([], [], skipped_transactions, rejected)
+        print_summary(
+            [],
+            [],
+            skipped_transactions,
+            rejected,
+            duplicate_count=len(duplicates),
+            retryable_count=len(retryable),
+        )
         return 0
 
     confirmed_transactions = review_and_confirm(transactions, client, categories)
     skipped_transactions = [transaction for transaction in transactions if transaction.skipped]
     logger.info("Uploading %s transactions to %s.", len(confirmed_transactions), account.name)
-    uploaded, failed = upload_transactions(client, account, confirmed_transactions)
+    uploaded, failed = upload_transactions(
+        client,
+        account,
+        confirmed_transactions,
+        journal_dir,
+        journal,
+    )
     save_json_file(mapping_file, mapping_store)
     logger.info("Saved category mappings to %s.", mapping_file)
-    print_summary(uploaded, failed, skipped_transactions, rejected)
+    print_summary(
+        uploaded,
+        failed,
+        skipped_transactions,
+        rejected,
+        duplicate_count=len(duplicates),
+        retryable_count=len(retryable),
+    )
     return 0 if not failed else 1
 
 
@@ -597,6 +660,8 @@ def main() -> int:
     if args.timeout <= 0:
         raise EmpowerError("--timeout must be greater than 0.")
 
+    journal_dir = application_dir()
+    journal = load_journal(journal_dir)
     csrf, jsessionid, extra_cookies = ensure_empower_auth(force=args.force_login)
     transactions = read_transactions(csv_path)
     client = EmpowerClient(jsessionid=jsessionid, csrf=csrf, timeout=args.timeout, extra_cookies=extra_cookies)
@@ -606,6 +671,9 @@ def main() -> int:
         mapping_file,
         client,
         dry_run=args.dry_run,
+        retry_failed=args.retry_failed,
+        state_dir=journal_dir,
+        journal=journal,
     )
 
 

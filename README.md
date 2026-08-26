@@ -63,6 +63,7 @@ Default output filename:
 
 CSV columns:
 
+- `cardId`
 - `status`
 - `type`
 - `amount`
@@ -70,6 +71,8 @@ CSV columns:
 - `createdAt`
 - `merchant`
 - `category`
+
+Until the exact native Bilt transaction identifier is confirmed from a redacted payload, the uploader derives a versioned identity from `cardId` and the transaction's original economic fields.
 
 Protected-state behavior:
 
@@ -89,6 +92,8 @@ python -m empower.upload_transactions transactions_2026-03-01_2026-03-31.csv
 ```
 
 Before account or category lookup, the uploader accepts only rows whose trimmed values are exactly `SETTLED`, `PURCHASE` or `REFUND`, and `USD`. Every other row is excluded with one explicit reason in the preview summary.
+
+Each sequential upload is journaled under `%LOCALAPPDATA%\BiltEmpowerConnector` before and after the Empower request. Uploaded identities are skipped on later overlapping runs, pending identities stop the run for reconciliation, and `--retry-failed` explicitly retries confirmed failures.
 
 ### Empower Delete
 

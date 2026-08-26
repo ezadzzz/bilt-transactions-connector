@@ -11,6 +11,10 @@ class EmpowerLoginError(EmpowerError):
     """Raised when the automated Empower login flow fails."""
 
 
+class EmpowerConfirmedFailure(EmpowerError):
+    """Raised when Empower explicitly confirms that a requested write failed."""
+
+
 class BiltError(Exception):
     """Base error for Bilt API operations."""
 

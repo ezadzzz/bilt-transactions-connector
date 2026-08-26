@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import io
+import json
 import unittest
 from contextlib import redirect_stdout
 from decimal import Decimal
@@ -13,6 +14,7 @@ from unittest.mock import patch
 from empower.client import EmpowerClient
 from empower.models import CsvTransaction, EmpowerAccount, EmpowerCategory
 from empower.upload_transactions import read_transactions, run_workflow
+from utils.errors import EmpowerConfirmedFailure, EmpowerError
 
 
 class FakeResponse:
@@ -24,8 +26,9 @@ class FakeResponse:
 
 
 class RecordingSession:
-    def __init__(self) -> None:
+    def __init__(self, status_code: int = 200) -> None:
         self.amounts: list[str] = []
+        self.status_code = status_code
 
     def request(self, **kwargs: object) -> FakeResponse:
         payload = kwargs["data"]
@@ -33,14 +36,22 @@ class RecordingSession:
         amount = payload["amount"]
         assert isinstance(amount, str)
         self.amounts.append(amount)
-        return FakeResponse()
+        response = FakeResponse()
+        response.status_code = self.status_code
+        return response
 
 
 class FakeEmpowerClient:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        fail_merchants: set[str] | None = None,
+        ambiguous_merchants: set[str] | None = None,
+    ) -> None:
         self.categories_created = 0
         self.account_calls = 0
         self.category_calls = 0
+        self.fail_merchants = fail_merchants or set()
+        self.ambiguous_merchants = ambiguous_merchants or set()
         self.session = RecordingSession()
         self.transaction_client = EmpowerClient("fake-session", "fake-csrf")
         self.transaction_client.session = self.session  # type: ignore[assignment]
@@ -61,6 +72,10 @@ class FakeEmpowerClient:
         return [EmpowerCategory(1, "Groceries", "Expense", False)]
 
     def create_transaction(self, account_id: str, transaction: CsvTransaction) -> dict[str, object]:
+        if transaction.merchant in self.fail_merchants:
+            raise EmpowerConfirmedFailure("confirmed failure")
+        if transaction.merchant in self.ambiguous_merchants:
+            raise EmpowerError("ambiguous response")
         return self.transaction_client.create_transaction(account_id, transaction)
 
     def add_category(self, name: str) -> EmpowerCategory:
@@ -69,6 +84,28 @@ class FakeEmpowerClient:
 
 
 class UploadWorkflowTest(unittest.TestCase):
+    def test_empower_4xx_is_confirmed_but_5xx_is_ambiguous(self) -> None:
+        transaction = CsvTransaction(
+            row_number=2,
+            transaction_date=dt.date(2026, 8, 25),
+            merchant="Response classification",
+            bilt_category="Groceries",
+            amount=Decimal("1.00"),
+            currency="USD",
+            status="SETTLED",
+            transaction_type="PURCHASE",
+            subtype="",
+            empower_category=EmpowerCategory(1, "Groceries", "Expense", False),
+        )
+
+        for status_code, expected_type in [(400, EmpowerConfirmedFailure), (500, EmpowerError)]:
+            with self.subTest(status_code=status_code):
+                client = EmpowerClient("fake-session", "fake-csrf")
+                client.session = RecordingSession(status_code)  # type: ignore[assignment]
+                with self.assertRaises(expected_type) as raised:
+                    client.create_transaction("account-1", transaction)
+                self.assertIs(type(raised.exception), expected_type)
+
     def test_rejects_ineligible_rows_before_empower_calls(self) -> None:
         rejected_fields = [
             ("Pending", "PENDING", "PURCHASE", "USD", "status 'PENDING' is not SETTLED"),
@@ -107,6 +144,7 @@ class UploadWorkflowTest(unittest.TestCase):
                 Path(temporary_directory) / "category_mappings.json",
                 client,
                 dry_run=True,
+                state_dir=Path(temporary_directory) / "state",
             )
 
         self.assertEqual(0, exit_code)
@@ -130,6 +168,8 @@ class UploadWorkflowTest(unittest.TestCase):
                 status=" SETTLED ",
                 transaction_type=" PURCHASE ",
                 subtype="",
+                card_id="card-1",
+                created_at="2026-08-25T12:00:00Z",
             ),
             CsvTransaction(
                 row_number=3,
@@ -141,6 +181,8 @@ class UploadWorkflowTest(unittest.TestCase):
                 status="SETTLED",
                 transaction_type="REFUND",
                 subtype="",
+                card_id="card-1",
+                created_at="2026-08-25T13:00:00Z",
             ),
             CsvTransaction(
                 row_number=4,
@@ -166,6 +208,7 @@ class UploadWorkflowTest(unittest.TestCase):
                 transactions,
                 Path(temporary_directory) / "category_mappings.json",
                 client,
+                state_dir=Path(temporary_directory) / "state",
             )
 
         self.assertEqual(0, exit_code)
@@ -180,11 +223,21 @@ class UploadWorkflowTest(unittest.TestCase):
             with csv_path.open("w", encoding="utf-8", newline="") as file_handle:
                 writer = csv.DictWriter(
                     file_handle,
-                    fieldnames=["status", "type", "amount", "currency", "createdAt", "merchant", "category"],
+                    fieldnames=[
+                        "cardId",
+                        "status",
+                        "type",
+                        "amount",
+                        "currency",
+                        "createdAt",
+                        "merchant",
+                        "category",
+                    ],
                 )
                 writer.writeheader()
                 writer.writerow(
                     {
+                        "cardId": "card-1",
                         "status": "SETTLED",
                         "type": "PURCHASE",
                         "amount": "12.34",
@@ -196,6 +249,7 @@ class UploadWorkflowTest(unittest.TestCase):
                 )
                 writer.writerow(
                     {
+                        "cardId": "card-1",
                         "status": "SETTLED",
                         "type": "PURCHASE",
                         "amount": "5.67",
@@ -215,6 +269,7 @@ class UploadWorkflowTest(unittest.TestCase):
                     state_dir / "category_mappings.json",
                     client,
                     dry_run=True,
+                    state_dir=state_dir,
                 )
 
             self.assertEqual(0, exit_code)
@@ -224,6 +279,262 @@ class UploadWorkflowTest(unittest.TestCase):
             self.assertEqual(0, client.created)
             self.assertEqual(0, client.categories_created)
             self.assertFalse(state_dir.exists())
+
+    def test_partial_failure_is_restartable_without_duplicate_uploads(self) -> None:
+        transactions = [
+            CsvTransaction(
+                row_number=2,
+                transaction_date=dt.date(2026, 8, 25),
+                merchant="First",
+                bilt_category="Groceries",
+                amount=Decimal("12.34"),
+                currency="USD",
+                status="SETTLED",
+                transaction_type="PURCHASE",
+                subtype="",
+                card_id="card-1",
+                created_at="2026-08-25T12:00:00Z",
+            ),
+            CsvTransaction(
+                row_number=3,
+                transaction_date=dt.date(2026, 8, 25),
+                merchant="Second",
+                bilt_category="Groceries",
+                amount=Decimal("5.67"),
+                currency="USD",
+                status="SETTLED",
+                transaction_type="PURCHASE",
+                subtype="",
+                card_id="card-1",
+                created_at="2026-08-25T13:00:00Z",
+            ),
+        ]
+
+        with TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            mapping_file = root / "category_mappings.json"
+            state_dir = root / "state"
+
+            first_client = FakeEmpowerClient({"Second"})
+            with patch("builtins.input", return_value="a"):
+                self.assertEqual(
+                    1,
+                    run_workflow(
+                        transactions,
+                        mapping_file,
+                        first_client,
+                        state_dir=state_dir,
+                    ),
+                )
+            self.assertEqual(["-12.34"], first_client.session.amounts)
+
+            journal = json.loads((state_dir / "upload_journal.json").read_text(encoding="utf-8"))
+            entries_by_merchant = {
+                entry["metadata"]["merchant"]: (identity, entry)
+                for identity, entry in journal["entries"].items()
+            }
+            self.assertEqual("uploaded", entries_by_merchant["First"][1]["state"])
+            failed_identity = entries_by_merchant["Second"][0]
+            self.assertTrue(failed_identity.startswith("fallback:v1:"))
+            self.assertEqual("failed", entries_by_merchant["Second"][1]["state"])
+
+            before_dry_run = (state_dir / "upload_journal.json").read_bytes()
+            dry_run_client = FakeEmpowerClient()
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    0,
+                    run_workflow(
+                        transactions,
+                        mapping_file,
+                        dry_run_client,
+                        state_dir=state_dir,
+                        retry_failed=True,
+                        dry_run=True,
+                    ),
+                )
+            self.assertEqual(0, dry_run_client.created)
+            self.assertEqual(before_dry_run, (state_dir / "upload_journal.json").read_bytes())
+
+            second_client = FakeEmpowerClient()
+            with patch("builtins.input", return_value="a"):
+                self.assertEqual(
+                    0,
+                    run_workflow(
+                        transactions,
+                        mapping_file,
+                        second_client,
+                        state_dir=state_dir,
+                        retry_failed=True,
+                    ),
+                )
+            self.assertEqual(["-5.67"], second_client.session.amounts)
+
+            journal = json.loads((state_dir / "upload_journal.json").read_text(encoding="utf-8"))
+            self.assertEqual("uploaded", journal["entries"][failed_identity]["state"])
+            self.assertEqual(
+                ["pending", "failed", "pending", "uploaded"],
+                [item["state"] for item in journal["entries"][failed_identity]["transitions"]],
+            )
+
+    def test_ambiguous_response_remains_pending(self) -> None:
+        transaction = CsvTransaction(
+            row_number=2,
+            transaction_date=dt.date(2026, 8, 25),
+            merchant="Ambiguous",
+            bilt_category="Groceries",
+            amount=Decimal("1.00"),
+            currency="USD",
+            status="SETTLED",
+            transaction_type="PURCHASE",
+            subtype="",
+            card_id="card-1",
+            created_at="2026-08-25T12:00:00Z",
+        )
+
+        with TemporaryDirectory() as temporary_directory, patch("builtins.input", return_value="a"):
+            state_dir = Path(temporary_directory) / "state"
+            with self.assertRaisesRegex(EmpowerError, "ambiguous response"):
+                run_workflow(
+                    [transaction],
+                    Path(temporary_directory) / "category_mappings.json",
+                    FakeEmpowerClient(ambiguous_merchants={"Ambiguous"}),
+                    state_dir=state_dir,
+                )
+
+            journal = json.loads((state_dir / "upload_journal.json").read_text(encoding="utf-8"))
+            entry = next(iter(journal["entries"].values()))
+            self.assertEqual("pending", entry["state"])
+            self.assertEqual(["pending"], [item["state"] for item in entry["transitions"]])
+
+    def test_pending_identity_stops_before_empower_calls(self) -> None:
+        transaction = CsvTransaction(
+            row_number=2,
+            transaction_date=dt.date(2026, 8, 25),
+            merchant="Pending retry",
+            bilt_category="Groceries",
+            amount=Decimal("1.00"),
+            currency="USD",
+            status="SETTLED",
+            transaction_type="PURCHASE",
+            subtype="",
+            card_id="card-1",
+            created_at="2026-08-25T12:00:00Z",
+        )
+        client = FakeEmpowerClient()
+
+        with TemporaryDirectory() as temporary_directory:
+            state_dir = Path(temporary_directory) / "state"
+            state_dir.mkdir()
+            (state_dir / "state.json").write_text('{"version": 1}', encoding="utf-8")
+            identity = "fallback:v1:2e20a59c4a26087dbea209c6638f1dced0802f8969fc7e9fd5694ca60d4d06e3"
+            (state_dir / "upload_journal.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "entries": {
+                            identity: {
+                                "identity": identity,
+                                "metadata": {
+                                    "card_id": "card-1",
+                                    "created_at": "2026-08-25T12:00:00Z",
+                                    "merchant": "Pending retry",
+                                    "amount": "1",
+                                    "currency": "USD",
+                                    "type": "PURCHASE",
+                                },
+                                "state": "pending",
+                                "transitions": [{"state": "pending", "at": "2026-08-25T12:00:00+00:00"}],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(EmpowerError, "ambiguous pending"):
+                run_workflow(
+                    [transaction],
+                    Path(temporary_directory) / "category_mappings.json",
+                    client,
+                    state_dir=state_dir,
+                )
+
+        self.assertEqual(0, client.account_calls)
+        self.assertEqual(0, client.category_calls)
+        self.assertEqual(0, client.created)
+
+    def test_invalid_established_state_fails_closed(self) -> None:
+        transaction = CsvTransaction(
+            row_number=2,
+            transaction_date=dt.date(2026, 8, 25),
+            merchant="State check",
+            bilt_category="Groceries",
+            amount=Decimal("1.00"),
+            currency="USD",
+            status="SETTLED",
+            transaction_type="PURCHASE",
+            subtype="",
+            card_id="card-1",
+            created_at="2026-08-25T12:00:00Z",
+        )
+
+        cases = {
+            "missing required": ({"version": 1}, None),
+            "malformed": ({"version": 1}, "{"),
+            "duplicate keys": (
+                {"version": 1},
+                '{"version":1,"entries":{"conflict":{}},"entries":{}}',
+            ),
+            "unknown version": ({"version": 1}, {"version": 2, "entries": {}}),
+            "conflicting": (
+                {"version": 1},
+                {
+                    "version": 1,
+                    "entries": {
+                        "fallback:v1:wrong": {
+                            "identity": "fallback:v1:different",
+                            "metadata": {},
+                            "state": "pending",
+                            "transitions": [{"state": "pending", "at": "2026-08-25T12:00:00+00:00"}],
+                        }
+                    },
+                },
+            ),
+            "invalid transition": (
+                {"version": 1},
+                {
+                    "version": 1,
+                    "entries": {
+                        "bilt:bad": {
+                            "identity": "bilt:bad",
+                            "metadata": {},
+                            "state": "uploaded",
+                            "transitions": [{"state": "uploaded", "at": "2026-08-25T12:00:00+00:00"}],
+                        }
+                    },
+                },
+            ),
+        }
+
+        with TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            for name, (metadata, journal) in cases.items():
+                with self.subTest(name=name):
+                    state_dir = root / name
+                    state_dir.mkdir()
+                    (state_dir / "state.json").write_text(json.dumps(metadata), encoding="utf-8")
+                    if isinstance(journal, str):
+                        (state_dir / "upload_journal.json").write_text(journal, encoding="utf-8")
+                    elif journal is not None:
+                        (state_dir / "upload_journal.json").write_text(json.dumps(journal), encoding="utf-8")
+
+                    with self.assertRaises(EmpowerError):
+                        run_workflow(
+                            [transaction],
+                            root / "category_mappings.json",
+                            FakeEmpowerClient(),
+                            state_dir=state_dir,
+                        )
 
 
 if __name__ == "__main__":

@@ -40,6 +40,8 @@ Options:
 - `--force-login`: ignore the cached session and re-authenticate
 - `--mapping-file <path>`: override the local Bilt-to-Empower mapping file
 - `--timeout <seconds>`: override the HTTP timeout
+- `--dry-run`: preview without uploads or journal transitions
+- `--retry-failed`: explicitly retry previously confirmed failures
 
 Workflow:
 
@@ -53,14 +55,17 @@ Workflow:
    - interactive selection with fuzzy suggestions
 5. For unmatched categories, choose to map, create a category, or skip the transaction
 6. Review the full upload batch before submission
-7. Upload the accepted transactions to Empower
-8. Save reusable category mappings for future runs
+7. Skip identities already confirmed uploaded and stop if any prior request remains pending
+8. Journal `pending` immediately before each sequential Empower request, then `uploaded` or `failed`
+9. Save reusable category mappings for future runs
 
 Mapping file behavior:
 
 - Default mapping file: `%LOCALAPPDATA%\BiltEmpowerConnector\category_mappings.json`
 - New saved mappings are reused on later runs
 - Review-time one-off edits affect only the current run unless a new mapping is explicitly saved
+- Upload state is stored in versioned `state.json` and `upload_journal.json` files under `%LOCALAPPDATA%\BiltEmpowerConnector`
+- A failed identity is retried only with `--retry-failed`; a pending identity requires manual reconciliation
 
 Notes:
 
