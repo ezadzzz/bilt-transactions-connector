@@ -29,6 +29,7 @@ DEFAULT_MAPPING_FILE = Path(__file__).with_name("category_mappings.json")
 LOG_FORMAT = "[%(levelname)s] %(message)s"
 
 logger = logging.getLogger(__name__)
+RejectedTransaction = tuple[CsvTransaction, str]
 
 
 def parse_args() -> argparse.Namespace:
@@ -95,6 +96,34 @@ def read_transactions(csv_path: Path) -> list[CsvTransaction]:
     if not rows:
         raise EmpowerError("The CSV file does not contain any transaction rows.")
     return rows
+
+
+def classify_transactions(
+    transactions: list[CsvTransaction],
+) -> tuple[list[CsvTransaction], list[RejectedTransaction]]:
+    eligible: list[CsvTransaction] = []
+    rejected: list[RejectedTransaction] = []
+    for transaction in transactions:
+        status = transaction.status.strip()
+        transaction_type = transaction.transaction_type.strip()
+        currency = transaction.currency.strip()
+        if not status:
+            reason = "status is missing"
+        elif status != "SETTLED":
+            reason = f"status {status!r} is not SETTLED"
+        elif not transaction_type:
+            reason = "type is missing"
+        elif transaction_type not in {"PURCHASE", "REFUND"}:
+            reason = f"type {transaction_type!r} is not PURCHASE or REFUND"
+        elif not currency:
+            reason = "currency is missing"
+        elif currency != "USD":
+            reason = f"currency {currency!r} is not USD"
+        else:
+            eligible.append(transaction)
+            continue
+        rejected.append((transaction, reason))
+    return eligible, rejected
 
 
 def build_category_indexes(categories: list[EmpowerCategory]) -> tuple[dict[int, EmpowerCategory], dict[str, list[EmpowerCategory]]]:
@@ -482,11 +511,13 @@ def print_summary(
     uploaded: list[dict[str, Any]],
     failed: list[tuple[CsvTransaction, str]],
     skipped: list[CsvTransaction],
+    rejected: list[RejectedTransaction],
 ) -> None:
     print("\nUpload summary:")
     print(f"  Uploaded: {len(uploaded)}")
     print(f"  Failed:   {len(failed)}")
     print(f"  Skipped:  {len(skipped)}")
+    print(f"  Rejected: {len(rejected)}")
 
     if failed:
         print("\nFailures:")
@@ -497,6 +528,17 @@ def print_summary(
             )
 
 
+def print_rejections(rejected: list[RejectedTransaction]) -> None:
+    if not rejected:
+        return
+    print(f"\nRejected transactions ({len(rejected)}):")
+    for transaction, reason in rejected:
+        print(
+            f"  Row {transaction.row_number} | {transaction.merchant} | "
+            f"{format_decimal(transaction.amount)} | {reason}"
+        )
+
+
 def run_workflow(
     transactions: list[CsvTransaction],
     mapping_file: Path,
@@ -504,6 +546,15 @@ def run_workflow(
     *,
     dry_run: bool = False,
 ) -> int:
+    transactions, rejected = classify_transactions(transactions)
+    print_rejections(rejected)
+    if not transactions:
+        print("\nNo eligible transactions.")
+        if dry_run:
+            print("\nDry run: no transactions uploaded.")
+        print_summary([], [], [], rejected)
+        return 0
+
     mapping_store = load_mapping_file(mapping_file)
 
     logger.info("Fetching Empower accounts.")
@@ -524,7 +575,7 @@ def run_workflow(
         skipped_transactions = [transaction for transaction in transactions if transaction.skipped]
         print_review(transactions)
         print("\nDry run: no transactions uploaded.")
-        print_summary([], [], skipped_transactions)
+        print_summary([], [], skipped_transactions, rejected)
         return 0
 
     confirmed_transactions = review_and_confirm(transactions, client, categories)
@@ -533,7 +584,7 @@ def run_workflow(
     uploaded, failed = upload_transactions(client, account, confirmed_transactions)
     save_json_file(mapping_file, mapping_store)
     logger.info("Saved category mappings to %s.", mapping_file)
-    print_summary(uploaded, failed, skipped_transactions)
+    print_summary(uploaded, failed, skipped_transactions, rejected)
     return 0 if not failed else 1
 
 

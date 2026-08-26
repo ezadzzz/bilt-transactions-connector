@@ -5,7 +5,7 @@ The Bilt platform has undergone plenty of changes after their shift to Bilt 2.0 
 This repository contains three CLI entry points:
 
 - `python -m bilt.retrieve_transactions`: export Bilt card transactions to CSV
-- `python -m empower.upload_transactions`: upload a Bilt CSV into Empower
+- `python -m empower.upload_transactions`: upload eligible Bilt purchases and refunds into Empower
 - `python -m empower.delete_transactions`: review and delete manual Empower transactions
 
 Use module execution (`python -m ...`) from the repository root. That keeps imports consistent across the `bilt`, `empower`, and `utils` packages.
@@ -87,6 +87,8 @@ Quick start:
 ```bash
 python -m empower.upload_transactions transactions_2026-03-01_2026-03-31.csv
 ```
+
+Before account or category lookup, the uploader accepts only rows whose trimmed values are exactly `SETTLED`, `PURCHASE` or `REFUND`, and `USD`. Every other row is excluded with one explicit reason in the preview summary.
 
 ### Empower Delete
 
