@@ -45,13 +45,14 @@ What it does:
 
 1. Authenticates with Bilt using the cached JWT, then the cached refresh token, then SMS OTP if needed.
 2. Fetches your Bilt wallet and shows a numbered card-selection menu.
-3. Prompts for a start and end date.
+3. Prompts for a start and end date unless both are supplied as flags.
 4. Retrieves paginated transactions for the selected card.
 5. Writes the result to CSV.
 
 Common flags:
 
 - `--output <path>`: write the CSV to a custom location
+- `--start-date <YYYY-MM-DD>` and `--end-date <YYYY-MM-DD>`: supply a noninteractive date range
 - `--page-size <n>`: override the Bilt transactions page size
 - `--force-otp`: ignore the cache and force a new OTP login
 
@@ -94,6 +95,43 @@ python -m empower.upload_transactions transactions_2026-03-01_2026-03-31.csv
 Before account or category lookup, the uploader accepts only rows whose trimmed values are exactly `SETTLED`, `PURCHASE` or `REFUND`, and `USD`. Every other row is excluded with one explicit reason in the preview summary.
 
 Each sequential upload is journaled under `%LOCALAPPDATA%\BiltEmpowerConnector` before and after the Empower request. Uploaded identities are skipped on later overlapping runs, pending identities stop the run for reconciliation, and `--retry-failed` explicitly retries confirmed failures.
+
+### Weekly Workflow
+
+From PowerShell, run:
+
+```powershell
+.\run_weekly.ps1
+```
+
+The launcher exports activity from today through 29 days earlier, then runs the guarded uploader. The uploader still prints the complete classification and requires confirmation immediately before writes.
+
+Preview the same workflow without Empower writes or journal transitions:
+
+```powershell
+.\run_weekly.ps1 -DryRun
+```
+
+Use an explicit calendar month for a later, approved backfill:
+
+```powershell
+.\run_weekly.ps1 -StartDate 2026-07-01 -EndDate 2026-07-31
+```
+
+Any exporter or uploader failure stops the launcher and is returned as a nonzero exit code. The launcher does not install dependencies or schedule itself.
+
+### Live Smoke-Test Gate
+
+Do not perform this procedure without separate explicit approval for credentials, MFA, and the live create/delete actions.
+
+1. Run `.\run_weekly.ps1 -DryRun` and verify the preview reports no Empower creates or deletes.
+2. Create a one-row test CSV under `%LOCALAPPDATA%\BiltEmpowerConnector\exports`, not in this repository. Include the required `cardId,status,type,amount,currency,createdAt,merchant,category` header and one row with a disposable card ID, current ISO timestamp, unique merchant such as `Bilt connector smoke test`, category, `SETTLED`, `PURCHASE`, `0.01`, and `USD`.
+3. Run `python -m empower.upload_transactions <smoke-test-csv>` and accept only after the preview shows the exact `Bilt 2.0` account and one test row.
+4. In Empower, visually verify the account, date, merchant, category, and `-0.01` amount.
+5. Run `python -m empower.delete_transactions`, select only that manual test row, review it, and confirm deletion.
+6. Visually verify the row is gone, then rerun `python -m empower.upload_transactions <smoke-test-csv> --dry-run` and verify it is classified as an uploaded duplicate with no write.
+
+Historical backfill and the weekly routine remain gated until this smoke test passes.
 
 ### Empower Delete
 
