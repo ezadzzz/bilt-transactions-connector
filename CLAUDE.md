@@ -43,3 +43,17 @@ Token state is DPAPI-encrypted at `%LOCALAPPDATA%\BiltEmpowerConnector\bilt_auth
 **Known Bilt API quirk:** The transactions endpoint returns rows with dates before the requested `startDate`. `fetch_transactions` filters these out client-side.
 
 **Import requirement:** Always run via `python -m <package>.<module>` from the repo root. Direct file execution breaks relative imports.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are tracked in this repository's GitHub Issues. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Use the five default triage labels. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Use the single-context layout. See `docs/agents/domain.md`.
