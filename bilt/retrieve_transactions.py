@@ -379,12 +379,13 @@ def choose_card(cards: list[dict[str, str]]) -> str:
         print_warn("Choice out of range.")
 
 
-def flatten_transaction(tx: dict[str, Any]) -> dict[str, str]:
+def flatten_transaction(tx: dict[str, Any], card_id: str) -> dict[str, str]:
     category = tx.get("displayCategory")
     if category != "RENT":
         category = tx.get("merchant").get("category") if tx.get("merchant") and isinstance(tx.get("merchant").get("category"), str) else None
 
     row = {
+        "cardId": card_id,
         "status": tx.get("status"),
         "type": tx.get("type"),
         "amount": tx.get("amount").get("amount"),
@@ -481,6 +482,7 @@ def fetch_transactions(
 
 def write_csv(output_path: Path, rows: list[dict[str, str]]) -> None:
     fields = [
+        "cardId",
         "status",
         "type",
         "amount",
@@ -554,7 +556,7 @@ def main() -> int:
     cache["updated_at"] = int(time.time())
     save_cache(cache_path, cache)
 
-    rows = [flatten_transaction(tx) for tx in transactions]
+    rows = [flatten_transaction(tx, card_id) for tx in transactions]
 
     output_path = (
         Path(args.output)

@@ -46,5 +46,7 @@ class CsvTransaction:
     status: str
     transaction_type: str
     subtype: str
+    card_id: str = ""
+    created_at: str = ""
     empower_category: EmpowerCategory | None = None
     skipped: bool = False
