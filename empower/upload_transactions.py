@@ -6,13 +6,14 @@ from __future__ import annotations
 import argparse
 import csv
 import logging
+from decimal import Decimal
 from difflib import get_close_matches
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .auth import ensure_empower_auth
 from .client import EmpowerClient
-from .upload_journal import classify_journal, load_journal, record_transition
+from .upload_journal import classify_journal, load_journal, pending_identities, record_transition
 from utils.helpers import (
     ask_non_empty,
     format_decimal,
@@ -278,6 +279,8 @@ def prompt_resolution_action(
 def create_new_category_flow(client: EmpowerClient, categories: list[EmpowerCategory]) -> EmpowerCategory:
     while True:
         name = ask_non_empty("New Empower category name")
+        if input(f"Create Empower category '{name}' now? [y/N]: ").strip().lower() != "y":
+            raise EmpowerError("Category creation cancelled before confirmation.")
         try:
             category = client.add_category(name)
         except EmpowerError as exc:
@@ -432,7 +435,8 @@ def print_review(transactions: list[CsvTransaction]) -> list[CsvTransaction]:
     skipped = [transaction for transaction in transactions if transaction.skipped]
 
     if not included:
-        raise EmpowerError("All transactions are currently skipped. Nothing is available to upload.")
+        print("\nBatch review:\n  No transactions are available to upload after category resolution.")
+        return []
 
     print("\nBatch review:")
     header = (
@@ -464,9 +468,13 @@ def review_and_confirm(
     transactions: list[CsvTransaction],
     client: EmpowerClient,
     categories: list[EmpowerCategory],
+    print_preview: Callable[[], None],
 ) -> list[CsvTransaction]:
     while True:
+        print_preview()
         included = print_review(transactions)
+        if not included:
+            return []
         print("Options: [a]ccept batch, [e]dit one transaction, [q]uit without uploading")
         choice = input("Choose an option (a/e/q): ").strip().lower()
         if choice == "a":
@@ -495,6 +503,7 @@ def review_and_confirm(
             suggestions,
             save_mapping=False,
             mapping_store=None,
+            allow_create=True,
         )
 
 
@@ -504,10 +513,17 @@ def upload_transactions(
     transactions: list[CsvTransaction],
     state_dir: Path,
     journal: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[tuple[CsvTransaction, str]]]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[tuple[CsvTransaction, str]],
+    list[tuple[CsvTransaction, str]],
+    list[CsvTransaction],
+]:
     successes: list[dict[str, Any]] = []
     failures: list[tuple[CsvTransaction, str]] = []
-    for transaction in transactions:
+    ambiguous: list[tuple[CsvTransaction, str]] = []
+    unattempted: list[CsvTransaction] = []
+    for index, transaction in enumerate(transactions):
         record_transition(state_dir, journal, transaction, "pending")
         try:
             response = client.create_transaction(account.account_id, transaction)
@@ -515,9 +531,13 @@ def upload_transactions(
             record_transition(state_dir, journal, transaction, "failed")
             failures.append((transaction, str(exc)))
             continue
+        except EmpowerError as exc:
+            ambiguous.append((transaction, str(exc)))
+            unattempted = transactions[index + 1 :]
+            break
         record_transition(state_dir, journal, transaction, "uploaded")
         successes.append(response)
-    return successes, failures
+    return successes, failures, ambiguous, unattempted
 
 
 def print_summary(
@@ -528,10 +548,16 @@ def print_summary(
     *,
     duplicate_count: int = 0,
     retryable_count: int = 0,
+    ambiguous: list[tuple[CsvTransaction, str]] | None = None,
+    unattempted: list[CsvTransaction] | None = None,
 ) -> None:
+    ambiguous = ambiguous or []
+    unattempted = unattempted or []
     print("\nUpload summary:")
     print(f"  Uploaded: {len(uploaded)}")
     print(f"  Failed:   {len(failed)}")
+    print(f"  Ambiguous:     {len(ambiguous)}")
+    print(f"  Not attempted: {len(unattempted)}")
     print(f"  Skipped:  {len(skipped)}")
     print(f"  Rejected: {len(rejected)}")
     print(f"  Duplicate: {duplicate_count}")
@@ -544,17 +570,53 @@ def print_summary(
                 f"  Row {transaction.row_number} | {transaction.merchant} | "
                 f"{format_decimal(transaction.amount)} | {message}"
             )
+    if ambiguous:
+        print("\nAmbiguous outcomes:")
+        for transaction, message in ambiguous:
+            print(
+                f"  Row {transaction.row_number} | {transaction.merchant} | "
+                f"{format_decimal(transaction.amount)} | {message}"
+            )
 
 
 def print_rejections(rejected: list[RejectedTransaction]) -> None:
     if not rejected:
         return
     print(f"\nRejected transactions ({len(rejected)}):")
+    by_reason: dict[str, list[CsvTransaction]] = {}
     for transaction, reason in rejected:
-        print(
-            f"  Row {transaction.row_number} | {transaction.merchant} | "
-            f"{format_decimal(transaction.amount)} | {reason}"
-        )
+        by_reason.setdefault(reason, []).append(transaction)
+    for reason, transactions in by_reason.items():
+        total = sum((transaction.amount for transaction in transactions), Decimal())
+        print(f"  {reason}: {len(transactions)} | total {format_decimal(total)}")
+        for transaction in transactions:
+            print(
+                f"    Row {transaction.row_number} | {transaction.merchant} | "
+                f"{format_decimal(transaction.amount)}"
+            )
+
+
+def print_classification(
+    candidates: list[CsvTransaction],
+    rejected: list[RejectedTransaction],
+    duplicates: list[CsvTransaction],
+    ambiguous: list[CsvTransaction],
+    retryable: list[CsvTransaction],
+    skipped: list[CsvTransaction] | None = None,
+) -> None:
+    skipped = skipped or []
+
+    def total(transactions: list[CsvTransaction]) -> str:
+        return format_decimal(sum((transaction.amount for transaction in transactions), Decimal()))
+
+    print("\nBatch classification:")
+    print(f"  Eligible candidates:  {len(candidates)} | total {total(candidates)}")
+    print(f"  Rejected:             {len(rejected)} | total {total([item[0] for item in rejected])}")
+    print(f"  Uploaded duplicates:  {len(duplicates)} | total {total(duplicates)}")
+    print(f"  Ambiguous pending:    {len(ambiguous)} | total {total(ambiguous)}")
+    print(f"  Retryable failures:   {len(retryable)} | total {total(retryable)}")
+    print(f"  Skipped:              {len(skipped)} | total {total(skipped)}")
+    print_rejections(rejected)
 
 
 def run_workflow(
@@ -568,8 +630,8 @@ def run_workflow(
     journal: dict[str, Any] | None = None,
 ) -> int:
     transactions, rejected = classify_transactions(transactions)
-    print_rejections(rejected)
     if not transactions:
+        print_classification([], rejected, [], [], [])
         print("\nNo eligible transactions.")
         if dry_run:
             print("\nDry run: no transactions uploaded.")
@@ -578,12 +640,38 @@ def run_workflow(
 
     journal_dir = state_dir or application_dir()
     journal = journal if journal is not None else load_journal(journal_dir)
-    transactions, duplicates, retryable = classify_journal(
-        transactions,
-        journal,
-        retry_failed=retry_failed,
-    )
+    classified_transactions = transactions
+    candidates, duplicates, retryable, ambiguous = classify_journal(transactions, journal)
+    selected_object_ids = {id(transaction) for transaction in candidates}
+    if retry_failed:
+        selected_object_ids.update(id(transaction) for transaction in retryable)
+    transactions = [
+        transaction
+        for transaction in classified_transactions
+        if id(transaction) in selected_object_ids
+    ]
+    pending = pending_identities(journal)
+    if pending:
+        print_classification(candidates, rejected, duplicates, ambiguous, retryable)
+        print("\nAmbiguous pending identities:")
+        for identity in pending:
+            print(f"  {identity}")
+        print_summary(
+            [],
+            [],
+            [],
+            rejected,
+            duplicate_count=len(duplicates),
+            retryable_count=0 if retry_failed else len(retryable),
+            ambiguous=[(transaction, "pending journal state") for transaction in ambiguous],
+            unattempted=transactions,
+        )
+        raise EmpowerError(
+            "Journal contains an ambiguous pending upload; reconcile it before starting new writes: "
+            + ", ".join(pending)
+        )
     if not transactions:
+        print_classification(candidates, rejected, duplicates, [], retryable)
         print("\nNo new transactions available to upload.")
         if dry_run:
             print("\nDry run: no transactions uploaded.")
@@ -601,10 +689,40 @@ def run_workflow(
 
     logger.info("Fetching Empower accounts.")
     accounts = client.get_accounts()
-    account = client.choose_account(accounts)
+    matching_accounts = [account for account in accounts if account.name == "Bilt 2.0"]
+    if len(matching_accounts) != 1:
+        raise EmpowerError(
+            f"Expected exactly one Empower account named 'Bilt 2.0'; found {len(matching_accounts)}."
+        )
+    account = matching_accounts[0]
 
     logger.info("Fetching Empower categories.")
     categories = client.get_categories()
+    candidate_ids = {id(transaction) for transaction in candidates}
+
+    def print_current_classification() -> None:
+        skipped = [transaction for transaction in transactions if transaction.skipped]
+        preview_candidates = [
+            transaction
+            for transaction in transactions
+            if not transaction.skipped and id(transaction) in candidate_ids
+        ]
+        preview_retryable = [
+            transaction
+            for transaction in retryable
+            if not retry_failed or not transaction.skipped
+        ]
+        print_classification(
+            preview_candidates,
+            rejected,
+            duplicates,
+            [],
+            preview_retryable,
+            skipped,
+        )
+
+    if not dry_run:
+        print_current_classification()
     resolve_categories(
         transactions,
         client,
@@ -614,8 +732,9 @@ def run_workflow(
     )
 
     if dry_run:
+        print_current_classification()
         skipped_transactions = [transaction for transaction in transactions if transaction.skipped]
-        print_review(transactions)
+        reviewed_transactions = print_review(transactions)
         print("\nDry run: no transactions uploaded.")
         print_summary(
             [],
@@ -623,14 +742,30 @@ def run_workflow(
             skipped_transactions,
             rejected,
             duplicate_count=len(duplicates),
-            retryable_count=len(retryable),
+            retryable_count=0 if retry_failed else len(retryable),
+            unattempted=reviewed_transactions,
         )
         return 0
 
-    confirmed_transactions = review_and_confirm(transactions, client, categories)
+    confirmed_transactions = review_and_confirm(
+        transactions,
+        client,
+        categories,
+        print_current_classification,
+    )
     skipped_transactions = [transaction for transaction in transactions if transaction.skipped]
+    if not confirmed_transactions:
+        print_summary(
+            [],
+            [],
+            skipped_transactions,
+            rejected,
+            duplicate_count=len(duplicates),
+            retryable_count=0 if retry_failed else len(retryable),
+        )
+        return 0
     logger.info("Uploading %s transactions to %s.", len(confirmed_transactions), account.name)
-    uploaded, failed = upload_transactions(
+    uploaded, failed, ambiguous_uploads, unattempted = upload_transactions(
         client,
         account,
         confirmed_transactions,
@@ -645,9 +780,13 @@ def run_workflow(
         skipped_transactions,
         rejected,
         duplicate_count=len(duplicates),
-        retryable_count=len(retryable),
+        retryable_count=0 if retry_failed else len(retryable),
+        ambiguous=ambiguous_uploads,
+        unattempted=unattempted,
     )
-    return 0 if not failed else 1
+    if uploaded:
+        print("\nReminder: update the Bilt 2.0 manual liability balance separately in Empower.")
+    return 0 if not failed and not ambiguous_uploads else 1
 
 
 def main() -> int:

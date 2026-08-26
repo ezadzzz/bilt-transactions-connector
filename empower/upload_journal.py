@@ -145,20 +145,17 @@ def load_journal(state_dir: Path) -> dict[str, Any]:
 def classify_journal(
     transactions: list[CsvTransaction],
     journal: dict[str, Any],
-    *,
-    retry_failed: bool,
-) -> tuple[list[CsvTransaction], list[CsvTransaction], list[CsvTransaction]]:
+) -> tuple[
+    list[CsvTransaction],
+    list[CsvTransaction],
+    list[CsvTransaction],
+    list[CsvTransaction],
+]:
     entries = journal["entries"]
-    pending = [identity for identity, entry in entries.items() if entry["state"] == "pending"]
-    if pending:
-        raise EmpowerError(
-            "Journal contains an ambiguous pending upload; reconcile it before starting new writes: "
-            + ", ".join(pending)
-        )
-
     candidates: list[CsvTransaction] = []
     duplicates: list[CsvTransaction] = []
     retryable: list[CsvTransaction] = []
+    ambiguous: list[CsvTransaction] = []
     seen: dict[str, dict[str, str]] = {}
     for transaction in transactions:
         identity = transaction_identity(transaction)
@@ -177,11 +174,17 @@ def classify_journal(
             raise EmpowerError(f"Journal metadata conflicts for source identity {identity}.")
         elif entry["state"] == "uploaded":
             duplicates.append(transaction)
-        elif retry_failed:
-            candidates.append(transaction)
+        elif entry["state"] == "pending":
+            ambiguous.append(transaction)
         else:
             retryable.append(transaction)
-    return candidates, duplicates, retryable
+    return candidates, duplicates, retryable, ambiguous
+
+
+def pending_identities(journal: dict[str, Any]) -> list[str]:
+    return [
+        identity for identity, entry in journal["entries"].items() if entry["state"] == "pending"
+    ]
 
 
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
